@@ -2089,3 +2089,215 @@ direction.
    `depends_on_eligibility` need to live on the method or the quantity?
    Current design places it on the option, and businesses split into separate
    methods if the gating differs. Edge cases may emerge.
+
+---
+
+## Appendix C: Grocery & Local Fulfillment Adjacent Requirements
+
+The following requirements have been identified as critical adjacent concerns
+for grocery and store-level local fulfillment. They are **not in scope for
+this RFC** but are documented here to acknowledge them as known gaps and to
+inform follow-up work. Feedback from omnichannel retail operators (notably
+Target) confirms that these are operational realities that surface the moment
+fulfillment moves from deep-inventory warehouses to shallow-inventory stores
+with human pickers.
+
+**Key question for the group:** Are any of these hard blockers for adopting
+the local fulfillment capability as proposed in this RFC? Or can retailers
+implement pickup/curbside/local delivery today and layer in substitution,
+variable pricing, and over-authorization when follow-up RFCs land?
+
+### C1. Substitution / Backup Items
+
+**Problem:** When a store associate picks an order and the requested item is
+out of stock, the standard practice is to offer a substitute. This is
+especially common in grocery (produce, dairy, packaged goods) but applies to
+general merchandise as well. Today, substitution flows are handled entirely
+inside retailer-specific apps (Shipt, Target Drive Up, Walmart, Instacart)
+with no interoperability.
+
+**Why it matters for local fulfillment:** Store-level inventory is shallow
+and volatile — out-of-stocks at pick time are routine, not exceptional. A
+local fulfillment protocol that cannot express substitution forces platforms
+to fall back to `continue_url` for the entire post-checkout pick flow,
+undermining the value of protocol-level local fulfillment.
+
+**Minimum viable protocol surface (strawman for discussion):**
+
+- **Checkout-time preferences per line item** — a mechanism for buyers to
+  express substitution intent:
+  - `"allow_substitution": true` (accept business-selected substitute)
+  - `"allow_substitution": false` (refund if unavailable)
+  - `"preferred_substitute_id": "sku_xyz"` (buyer-specified backup)
+  - `"substitution_preference": "similar_item" | "same_brand" | "none"`
+
+- **Substitute candidate declaration** — a way for businesses to declare
+  valid substitutes per line item, either as explicit SKU references or via
+  category/attribute-based matching hints. This likely lives in catalog
+  (substitute relationships are product data, not fulfillment data).
+
+- **Post-purchase substitution events** — new lifecycle events:
+  - `substitution_proposed` — associate proposes a substitute; payload
+    includes original item, proposed substitute, price difference
+  - `substitution_accepted` / `substitution_rejected` — buyer response
+  - `substitution_applied` — substitute confirmed and order updated
+  - `item_removed` — item removed from order (no substitute available or
+    buyer declined)
+
+- **Price difference handling** — does the buyer pay the substitute price or
+  the original price? This is business policy, but the protocol needs to
+  express the delta (e.g., `price_adjustment` on the substitution event).
+
+- **Eligibility interaction** — some membership tiers offer free substitution
+  upgrades (e.g., "we'll give you the name brand at the store brand price").
+  This could hook into the `depends_on_eligibility` pattern from §13.
+
+**Proposed vehicle:** A dedicated `dev.ucp.shopping.substitution` capability
+or extension, scoped in a follow-up RFC. Substitution touches catalog (what
+are valid substitutes?), checkout (buyer preferences), and post-purchase
+(notification, approval/rejection, price adjustment) — bundling it into this
+RFC would significantly expand scope.
+
+**Open question:** Does substitution belong as an extension of fulfillment,
+or as a standalone capability? It feels cross-cutting — it's triggered by
+fulfillment but affects line items, pricing, and the order lifecycle.
+
+### C2. Price Range / Random Weight / Min-Max Pricing
+
+**Problem:** Many grocery and fresh items are sold by weight — meat, deli,
+produce, bulk goods. The price at checkout is an *estimate* based on an
+average or requested weight. The actual price is not known until the item is
+picked and weighed at the store. This creates a gap in UCP's current pricing
+model, where `line_item.totals` is a fixed amount.
+
+**Why it matters for local fulfillment:** Variable-weight pricing is
+universal in grocery. A local fulfillment protocol that cannot express
+estimated vs. actual pricing forces grocery retailers to either round up
+(overcharging buyers) or handle the adjustment entirely outside the protocol.
+
+**Minimum viable protocol surface (strawman for discussion):**
+
+- **Price type indicator on line items:**
+  ```json
+  {
+    "price_type": "fixed | estimated | per_unit_weight",
+    "estimated_range": {
+      "min_amount": 450,
+      "max_amount": 680
+    },
+    "unit_pricing": {
+      "price_per_unit": 899,
+      "unit": "lb | kg | oz",
+      "estimated_quantity": 1.5
+    }
+  }
+  ```
+
+- **Price resolution event** — a post-checkout lifecycle event when the
+  actual weight/price is confirmed:
+  - `price_adjusted` — actual weight confirmed; payload includes original
+    estimate, actual amount, and delta
+  - This event would update the order total and trigger a payment adjustment
+
+- **Catalog representation** — `variant` pricing would need to express
+  per-unit pricing and estimated ranges, not just a single `price` amount.
+  This affects `catalog_search` and `catalog_lookup` responses.
+
+- **Interaction with `location_availability`** — a store might have
+  "approximately 2.3 lbs of chicken breast available," but this is likely
+  too granular for the protocol. Availability probably stays boolean/coarse;
+  weight variability is handled at the line item pricing level.
+
+**Proposed vehicle:** A `dev.ucp.shopping.variable_pricing` extension or
+similar, scoped in a follow-up RFC. This cuts across catalog (displaying
+estimated prices), checkout (estimated totals), and order (price adjustments
+post-pick).
+
+**Open question:** Is variable-weight pricing grocery-specific enough to
+warrant its own extension, or should it be part of a broader "estimated
+pricing" model that also covers things like custom configurations, made-to-
+order items, and quote-based pricing?
+
+### C3. Over-Authorization for Substitutions and Weight Differences
+
+**Problem:** Retailers routinely authorize payment for 10-15% above the cart
+total to cover substitutions that cost more than the original item, weight-
+based items that come in heavier than estimated, and (rarely) last-minute
+picker additions. This is standard practice for Instacart, Shipt, Walmart
+Grocery, Target Drive Up, and essentially every grocery delivery/pickup
+service.
+
+**Why it matters for local fulfillment:** Without over-authorization, any
+price increase from substitution or weight variance would require a second
+authorization — adding friction, risking declines, and degrading the buyer
+experience. The payment must be authorized for enough to cover reasonable
+variance at checkout time.
+
+**Minimum viable protocol surface (strawman for discussion):**
+
+- **Authorization buffer declaration** — where does the over-auth percentage
+  or amount live?
+  - Business-level: `business_fulfillment_config.authorization_buffer_percent: 15`
+  - Per-method: local delivery and pickup might have different buffers than
+    shipping (shipping rarely needs over-auth)
+  - Per-line-item: variable-weight items might carry a higher buffer than
+    fixed-price items
+
+- **Checkout totals distinction:**
+  - `display_total` — what the buyer sees ("estimated total: $47.50")
+  - `authorization_total` — what the PSP authorizes ("authorized: $54.63")
+  - `settlement_total` — what the buyer actually pays post-pick ("charged:
+    $49.12")
+  - Or: is this purely a business-side concern where the business authorizes
+    more than the displayed total and settles for the actual amount, with no
+    protocol representation needed?
+
+- **Buyer transparency** — some jurisdictions require disclosure of over-
+  authorization. Should the protocol carry a signal like "your card may be
+  authorized for up to X% more than the displayed total"? Or is that
+  business-side messaging via the existing `description` / `message` fields?
+
+- **Payment architecture coordination** — over-auth is tightly coupled to
+  the payment handler / PSP side of UCP. The `totals` model, the payment
+  token exchange, and the settlement flow all need to be aware of the
+  buffer. This likely requires coordination with whoever owns the payment
+  architecture spec.
+
+**Proposed vehicle:** A payment architecture extension, coordinated with the
+PSP/payment handler spec owners. Over-authorization is not purely a
+fulfillment concern — it's a payment concern triggered by fulfillment
+realities.
+
+**Open question:** Is over-authorization a protocol-level concern at all, or
+is it an implementation detail between the business and their PSP? If the
+business simply authorizes a higher amount and settles for less, does the
+platform or buyer need to know about the buffer? The answer likely depends on
+transparency/disclosure requirements, which vary by jurisdiction.
+
+### C4. Interaction Between C1–C3
+
+These three concerns are deeply intertwined in practice:
+
+1. A buyer orders 2 lbs of ground beef (variable weight) and a specific
+   brand of pasta sauce (fixed price).
+2. At pick time, the ground beef weighs 2.3 lbs (price increases) and the
+   pasta sauce is out of stock (substitution triggered).
+3. The substitute pasta sauce costs $1.50 more than the original.
+4. The total has increased by ~$2.50 over the checkout estimate.
+5. The over-authorization buffer covers this without a second auth.
+6. The buyer is notified of the substitution and weight adjustment, approves,
+   and the order settles at the actual amount.
+
+A complete grocery local fulfillment story requires all three pieces working
+together. The question for this group is whether they should be tackled as:
+
+- **(a) One combined RFC** — "Grocery Fulfillment Extensions" covering
+  substitution, variable pricing, and over-auth as a cohesive package
+- **(b) Two RFCs** — substitution + variable pricing together (they're
+  tightly coupled at the line item level), and over-auth separately (it's a
+  payment concern)
+- **(c) Three separate RFCs** — maximum modularity, but risks inconsistency
+  across the three
+
+Leaning toward **(b)** but would love input from folks closer to the payment
+architecture side.
